@@ -1,4 +1,4 @@
-"""Open-Meteo weather forecasting, arrival-time interpolation, and 0-48h corridor heatmap builder."""
+"""Weather forecasting with Open-Meteo primary, automatic MET Norway fallback, and caching."""
 
 from __future__ import annotations
 
@@ -13,10 +13,13 @@ from django.core.cache import cache
 
 from .risk import evaluate_checkpoint_risk
 
-HOURLY_VARS = "wind_speed_10m,wind_gusts_10m,rain,showers,snowfall,temperature_2m,weather_code"
+HOURLY_VARS = "wind_speed_10m,wind_gusts_10m,rain,showers,snowfall,temperature_2m"
 BATCH_SIZE = 75
-WEATHER_CACHE_TTL_SECONDS = 1800
-DEFAULT_FORECAST_DAYS = 5
+WEATHER_CACHE_TTL_SECONDS = 3600
+DEFAULT_FORECAST_DAYS = 4
+MET_NO_USER_AGENT = "SpotterRouteShield/1.0 github.com/Sivaranjani-Chinnadurai/weather-aware-truck-routing"
+MS_TO_MPH = 2.2369362920544
+MM_TO_INCH = 0.03937007874015748
 
 
 class WeatherError(Exception):
@@ -24,8 +27,8 @@ class WeatherError(Exception):
 
 
 def _cell_key(lat: float, lng: float) -> tuple[float, float]:
-    """Quantize coordinate to ~0.30 deg (~20 mi) grid cell to avoid API rate-limits while preserving regional accuracy."""
-    return (round(lat / 0.30) * 0.30, round(lng / 0.30) * 0.30)
+    """Quantize coordinate to ~0.50 deg (~35 mi) grid cell for fast, rate-limit-safe batching."""
+    return (round(lat / 0.50) * 0.50, round(lng / 0.50) * 0.50)
 
 
 def _fetch_open_meteo_chunk(
@@ -47,18 +50,13 @@ def _fetch_open_meteo_chunk(
     }
 
     last_exc: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             resp = requests.get(url, params=params, timeout=settings.HTTP_TIMEOUT_SECONDS)
             if resp.status_code == 429:
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise WeatherError(
-                    "Weather API rate limit reached briefly. Please wait ~15 seconds and retry."
-                )
-            if resp.status_code in (500, 502, 503, 504) and attempt < 2:
-                time.sleep(0.6)
+                raise WeatherError("Open-Meteo rate-limited")
+            if resp.status_code in (500, 502, 503, 504) and attempt == 0:
+                time.sleep(0.4)
                 continue
             if not resp.ok:
                 raise WeatherError(f"Weather API returned HTTP {resp.status_code}")
@@ -74,9 +72,113 @@ def _fetch_open_meteo_chunk(
         except requests.RequestException as exc:
             last_exc = exc
             if attempt == 0:
-                time.sleep(0.5)
+                time.sleep(0.4)
                 continue
     raise WeatherError(f"Weather API request failed: {last_exc}")
+
+
+def _parse_open_meteo_item(item: dict[str, Any]) -> dict[str, Any]:
+    hourly = item.get("hourly") or {}
+    times_iso = hourly.get("time") or []
+    epochs = [
+        datetime.fromisoformat(ts).replace(tzinfo=timezone.utc).timestamp()
+        for ts in times_iso
+    ]
+    return {
+        "epochs": epochs,
+        "times": times_iso,
+        "wind_speed_10m": [float(v or 0.0) for v in hourly.get("wind_speed_10m", [])],
+        "wind_gusts_10m": [float(v or 0.0) for v in hourly.get("wind_gusts_10m", [])],
+        "rain": [float(v or 0.0) for v in hourly.get("rain", [])],
+        "showers": [float(v or 0.0) for v in hourly.get("showers", [])],
+        "snowfall": [float(v or 0.0) for v in hourly.get("snowfall", [])],
+        "temperature_2m": [float(v if v is not None else 50.0) for v in hourly.get("temperature_2m", [])],
+        "weather_code": [0] * len(epochs),
+    }
+
+
+def _fetch_met_no_point(lat: float, lng: float) -> dict[str, Any]:
+    """Fallback weather fetch via MET Norway Locationforecast 2.0 (free, global, no API key)."""
+    url = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+    headers = {"User-Agent": MET_NO_USER_AGENT}
+    resp = requests.get(
+        url,
+        params={"lat": round(lat, 4), "lon": round(lng, 4)},
+        headers=headers,
+        timeout=settings.HTTP_TIMEOUT_SECONDS,
+    )
+    if not resp.ok:
+        raise WeatherError(f"Fallback weather API returned HTTP {resp.status_code}")
+
+    payload = resp.json()
+    timeseries = (payload.get("properties") or {}).get("timeseries") or []
+    if not timeseries:
+        raise WeatherError("Fallback weather API returned empty timeseries.")
+
+    epochs: list[float] = []
+    times: list[str] = []
+    winds: list[float] = []
+    gusts: list[float] = []
+    rains: list[float] = []
+    showers: list[float] = []
+    snows: list[float] = []
+    temps_f: list[float] = []
+
+    for entry in timeseries:
+        ts_str = entry.get("time") or ""
+        if not ts_str:
+            continue
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        epochs.append(dt.timestamp())
+        times.append(ts_str)
+
+        data = entry.get("data") or {}
+        instant = (data.get("instant") or {}).get("details") or {}
+        wind_ms = float(instant.get("wind_speed") or 0.0)
+        wind_mph = wind_ms * MS_TO_MPH
+        gust_ms = instant.get("wind_speed_of_gust")
+        gust_mph = float(gust_ms) * MS_TO_MPH if gust_ms is not None else wind_mph * 1.25
+        temp_c = float(instant.get("air_temperature") if instant.get("air_temperature") is not None else 10.0)
+        temp_f = temp_c * 9.0 / 5.0 + 32.0
+
+        next1 = data.get("next_1_hours") or {}
+        next6 = data.get("next_6_hours") or {}
+        if next1:
+            precip_mm = float((next1.get("details") or {}).get("precipitation_amount") or 0.0)
+            symbol = ((next1.get("summary") or {}).get("symbol_code") or "").lower()
+        else:
+            precip_mm = float((next6.get("details") or {}).get("precipitation_amount") or 0.0) / 6.0
+            symbol = ((next6.get("summary") or {}).get("symbol_code") or "").lower()
+
+        precip_in_hr = precip_mm * MM_TO_INCH
+        if "snow" in symbol or (precip_in_hr > 0 and temp_c <= 0.5):
+            rain_in = 0.0
+            snow_in = precip_in_hr * 10.0  # Standard 10:1 snow-to-liquid ratio
+        elif "sleet" in symbol:
+            rain_in = precip_in_hr * 0.5
+            snow_in = precip_in_hr * 5.0
+        else:
+            rain_in = precip_in_hr
+            snow_in = 0.0
+
+        winds.append(wind_mph)
+        gusts.append(gust_mph)
+        rains.append(rain_in)
+        showers.append(0.0)
+        snows.append(snow_in)
+        temps_f.append(temp_f)
+
+    return {
+        "epochs": epochs,
+        "times": times,
+        "wind_speed_10m": winds,
+        "wind_gusts_10m": gusts,
+        "rain": rains,
+        "showers": showers,
+        "snowfall": snows,
+        "temperature_2m": temps_f,
+        "weather_code": [0] * len(epochs),
+    }
 
 
 def fetch_weather_for_points(
@@ -84,47 +186,53 @@ def fetch_weather_for_points(
     forecast_days: int = DEFAULT_FORECAST_DAYS,
 ) -> dict[tuple[float, float], dict[str, Any]]:
     """
-    Fetch hourly forecasts for a list of (lat, lng) points using spatial deduplication,
-    in-memory caching, and parallel batched Open-Meteo requests.
-    Returns mapping from quantized cell key -> hourly dict with parsed epoch seconds.
+    Fetch hourly forecasts for (lat, lng) points using spatial deduplication, caching,
+    Open-Meteo batched requests, and automatic MET Norway fallback on rate limits.
     """
     unique_cells = list({_cell_key(lat, lng) for lat, lng in points})
     result: dict[tuple[float, float], dict[str, Any]] = {}
     missing_cells: list[tuple[float, float]] = []
 
     for cell in unique_cells:
-        ck = f"wx:{cell[0]:.3f},{cell[1]:.3f}:{forecast_days}"
+        ck = f"wx2:{cell[0]:.2f},{cell[1]:.2f}:{forecast_days}"
         cached = cache.get(ck)
         if cached is not None:
             result[cell] = cached
         else:
             missing_cells.append(cell)
 
-    if missing_cells:
-        chunks = [missing_cells[i : i + BATCH_SIZE] for i in range(0, len(missing_cells), BATCH_SIZE)]
-        for idx, chunk in enumerate(chunks):
-            if idx > 0:
-                time.sleep(0.25)
+    if not missing_cells:
+        return result
+
+    fallback_cells: list[tuple[float, float]] = []
+    chunks = [missing_cells[i : i + BATCH_SIZE] for i in range(0, len(missing_cells), BATCH_SIZE)]
+
+    for idx, chunk in enumerate(chunks):
+        if idx > 0:
+            time.sleep(0.2)
+        try:
             responses = _fetch_open_meteo_chunk(chunk, forecast_days)
             for cell, item in zip(chunk, responses):
-                hourly = item.get("hourly") or {}
-                times_iso = hourly.get("time") or []
-                epochs = [
-                    datetime.fromisoformat(ts).replace(tzinfo=timezone.utc).timestamp()
-                    for ts in times_iso
-                ]
-                parsed = {
-                    "epochs": epochs,
-                    "times": times_iso,
-                    "wind_speed_10m": [float(v or 0.0) for v in hourly.get("wind_speed_10m", [])],
-                    "wind_gusts_10m": [float(v or 0.0) for v in hourly.get("wind_gusts_10m", [])],
-                    "rain": [float(v or 0.0) for v in hourly.get("rain", [])],
-                    "showers": [float(v or 0.0) for v in hourly.get("showers", [])],
-                    "snowfall": [float(v or 0.0) for v in hourly.get("snowfall", [])],
-                    "temperature_2m": [float(v if v is not None else 50.0) for v in hourly.get("temperature_2m", [])],
-                    "weather_code": [int(v or 0) for v in hourly.get("weather_code", [])],
-                }
-                ck = f"wx:{cell[0]:.3f},{cell[1]:.3f}:{forecast_days}"
+                parsed = _parse_open_meteo_item(item)
+                ck = f"wx2:{cell[0]:.2f},{cell[1]:.2f}:{forecast_days}"
+                cache.set(ck, parsed, timeout=WEATHER_CACHE_TTL_SECONDS)
+                result[cell] = parsed
+        except WeatherError:
+            fallback_cells.extend(chunk)
+
+    if fallback_cells:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            future_to_cell = {
+                pool.submit(_fetch_met_no_point, cell[0], cell[1]): cell
+                for cell in fallback_cells
+            }
+            for future in as_completed(future_to_cell):
+                cell = future_to_cell[future]
+                try:
+                    parsed = future.result()
+                except requests.RequestException as exc:
+                    raise WeatherError(f"Weather service unavailable: {exc}") from exc
+                ck = f"wx2:{cell[0]:.2f},{cell[1]:.2f}:{forecast_days}"
                 cache.set(ck, parsed, timeout=WEATHER_CACHE_TTL_SECONDS)
                 result[cell] = parsed
 
@@ -140,11 +248,10 @@ def interpolate_weather_at_time(hourly: dict[str, Any], target_dt_utc: datetime)
     target_ts = target_dt_utc.astimezone(timezone.utc).timestamp()
     if target_ts < epochs[0] - 3600 or target_ts > epochs[-1] + 3600:
         raise WeatherError(
-            "Selected departure/arrival window is outside the available 5-day forecast range. "
-            "Please pick a departure time between today and 3 days ahead."
+            "Selected departure/arrival window is outside the available forecast range. "
+            "Please pick a departure time within the next 2–3 days."
         )
 
-    # Clamp slightly out-of-edge within 1h grace margin
     if target_ts <= epochs[0]:
         idx0, idx1, alpha = 0, 0, 0.0
     elif target_ts >= epochs[-1]:
@@ -226,7 +333,6 @@ def build_corridor_heatmap(
                 snow_in_hr=wx["snow_in_hr"],
                 load_weight_lb=load_weight_lb,
             )
-            # Continuous [0.08..1.0] intensity so mild corridors still render faintly & severe hotspots pop
             continuous_hazard = max(
                 risk.risk_score / 4.0,
                 min(1.0, wx["wind_mph"] / 60.0) * 0.55,

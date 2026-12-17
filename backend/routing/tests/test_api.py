@@ -40,8 +40,8 @@ def _mock_weather_map(points, forecast_days=10):
     for lat, lng in points:
         cell = _cell_key(lat, lng)
         cell_lat, cell_lng = cell
-        # Put high wind (40 mph) along route-1 middle (~41.7N, -90.0W) so load > 40k lb escalates it!
-        is_windy_corridor = abs(cell_lat - 41.7) < 0.25 and abs(cell_lng - (-90.0)) < 0.5
+        # Put high wind (40 mph) along route-1 middle (~41.5N, -90.0W) so load > 40k lb escalates it!
+        is_windy_corridor = abs(cell_lat - 41.5) < 0.25 and abs(cell_lng - (-90.0)) < 0.25
         wind_val = 40.0 if is_windy_corridor else 12.0
         res[cell] = {
             "epochs": epochs,

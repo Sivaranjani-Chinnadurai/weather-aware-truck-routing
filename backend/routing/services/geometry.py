@@ -243,7 +243,7 @@ def route_separation_miles(coords_a: list[list[float]], coords_b: list[list[floa
 def build_corridor_grid(
     routes_profiles: list[dict[str, Any]],
     flank_miles: float = 28.0,
-    max_points: int = 45,
+    max_points: int = 30,
 ) -> list[dict[str, float]]:
     """
     Create a deduplicated 2D weather corridor grid covering all route options plus
